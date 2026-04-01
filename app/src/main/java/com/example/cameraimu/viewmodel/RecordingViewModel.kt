@@ -2,6 +2,9 @@ package com.example.cameraimu.viewmodel
 
 import android.app.Application
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -91,52 +94,98 @@ class RecordingViewModel(application: Application) : AndroidViewModel(applicatio
     @androidx.camera.camera2.interop.ExperimentalCamera2Interop
     private fun discoverCameras() {
         val provider = cameraProvider ?: return
-        val backCameras = provider.availableCameraInfos.filter {
-            it.lensFacing == CameraSelector.LENS_FACING_BACK
+
+        // Use Camera2 CameraManager to enumerate all cameras with full info
+        val cm = context.getSystemService(android.content.Context.CAMERA_SERVICE) as CameraManager
+        val allIds = cm.cameraIdList
+
+        Log.d("CameraIMU", "Camera2 IDs: ${allIds.toList()}")
+
+        // Also get CameraX's available cameras for binding
+        val cameraXInfos = provider.availableCameraInfos
+        val cameraXBackIds = mutableSetOf<String>()
+        for (info in cameraXInfos) {
+            try {
+                val c2info = Camera2CameraInfo.from(info)
+                if (info.lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    cameraXBackIds.add(c2info.cameraId)
+                }
+            } catch (_: Exception) {}
         }
 
-        val lenses = mutableListOf<CameraLens>()
-        for (info in backCameras) {
-            val camera2Info = Camera2CameraInfo.from(info)
-            val cameraId = camera2Info.cameraId
-            val focalLengths = camera2Info.getCameraCharacteristic(
-                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
-            ) ?: continue
-            if (focalLengths.isEmpty()) continue
+        Log.d("CameraIMU", "CameraX back camera IDs: $cameraXBackIds")
 
-            val focalLength = focalLengths[0]
+        val lenses = mutableListOf<CameraLens>()
+
+        for (cameraId in allIds) {
+            val chars = cm.getCameraCharacteristics(cameraId)
+            val facing = chars.get(CameraCharacteristics.LENS_FACING)
+            if (facing != CameraMetadata.LENS_FACING_BACK) continue
+
+            // Check if this camera supports video (has BACKWARD_COMPATIBLE capability)
+            val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?: continue
+            val supportsVideo = capabilities.contains(
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE
+            )
+            if (!supportsVideo) continue
+
+            // Only include cameras that CameraX can bind to
+            if (cameraId !in cameraXBackIds) {
+                Log.d("CameraIMU", "Camera $cameraId: not in CameraX, skipping")
+                continue
+            }
+
+            val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            val focalLength = focalLengths?.firstOrNull() ?: 0f
+
+            // Classify by focal length relative to a "normal" ~4-5mm phone wide lens
             val type = when {
-                focalLength < 3.0f -> LensType.ULTRA_WIDE
-                focalLength < 6.0f -> LensType.WIDE
+                focalLength < 2.5f -> LensType.ULTRA_WIDE
+                focalLength < 7.0f -> LensType.WIDE
                 else -> LensType.TELEPHOTO
             }
+
+            val label = when (type) {
+                LensType.ULTRA_WIDE -> "0.5"
+                LensType.WIDE -> "1x"
+                LensType.TELEPHOTO -> "3x"
+            }
+
+            Log.d("CameraIMU", "Camera $cameraId: focal=$focalLength type=$type label=$label")
 
             val selector = CameraSelector.Builder()
                 .addCameraFilter { cameras ->
                     cameras.filter {
-                        Camera2CameraInfo.from(it).cameraId == cameraId
+                        try {
+                            Camera2CameraInfo.from(it).cameraId == cameraId
+                        } catch (_: Exception) {
+                            false
+                        }
                     }
                 }
                 .build()
 
-            lenses.add(
-                CameraLens(
-                    cameraSelector = selector,
-                    label = when (type) {
-                        LensType.ULTRA_WIDE -> "0.5"
-                        LensType.WIDE -> "1x"
-                        LensType.TELEPHOTO -> "3x"
-                    },
-                    type = type,
-                    focalLength = focalLength
-                )
-            )
+            lenses.add(CameraLens(selector, label, type, focalLength))
         }
 
         // Sort by focal length: ultra-wide → wide → telephoto
         lenses.sortBy { it.focalLength }
 
-        // Default to ultra-wide, fallback to wide
+        // If multiple cameras share the same label, disambiguate
+        val labelCounts = lenses.groupBy { it.label }
+        for ((label, group) in labelCounts) {
+            if (group.size > 1) {
+                group.forEachIndexed { i, lens ->
+                    val idx = lenses.indexOf(lens)
+                    lenses[idx] = lens.copy(label = "${label.removeSuffix("x")}${('a' + i)}")
+                }
+            }
+        }
+
+        Log.d("CameraIMU", "Final lenses: ${lenses.map { "${it.label} (${it.focalLength}mm)" }}")
+
+        // Default to ultra-wide, fallback to wide, fallback to first
         val defaultIndex = lenses.indexOfFirst { it.type == LensType.ULTRA_WIDE }
             .takeIf { it >= 0 }
             ?: lenses.indexOfFirst { it.type == LensType.WIDE }.takeIf { it >= 0 }
@@ -164,7 +213,21 @@ class RecordingViewModel(application: Application) : AndroidViewModel(applicatio
         videoCapture = VideoCapture.withOutput(recorder)
 
         val selector = lenses[_currentLensIndex.value].cameraSelector
-        camera = provider.bindToLifecycle(owner, selector, preview, videoCapture)
+        try {
+            camera = provider.bindToLifecycle(owner, selector, preview, videoCapture)
+            Log.d("CameraIMU", "Bound camera index=${_currentLensIndex.value} label=${lenses[_currentLensIndex.value].label}")
+        } catch (e: Exception) {
+            Log.e("CameraIMU", "Failed to bind camera ${lenses[_currentLensIndex.value].label}: ${e.message}")
+            // Fallback: try default back camera
+            try {
+                camera = provider.bindToLifecycle(
+                    owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, videoCapture
+                )
+                Log.d("CameraIMU", "Fell back to default back camera")
+            } catch (e2: Exception) {
+                Log.e("CameraIMU", "Failed to bind fallback camera: ${e2.message}")
+            }
+        }
     }
 
     fun switchCamera(index: Int) {
