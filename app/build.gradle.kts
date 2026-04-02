@@ -68,6 +68,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.2.1")
     implementation("androidx.media3:media3-ui:1.2.1")
 
+    // ML Kit Barcode scanning (bundled — works offline, no Google Play Services needed)
+    implementation("com.google.mlkit:barcode-scanning:17.2.0")
+
     // Accompanist for permissions
     implementation("com.google.accompanist:accompanist-permissions:0.34.0")
 }

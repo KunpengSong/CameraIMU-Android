@@ -8,8 +8,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -40,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -69,6 +67,9 @@ fun CameraScreen(viewModel: RecordingViewModel) {
     val lenses by viewModel.availableLenses.collectAsState()
     val currentLensIndex by viewModel.currentLensIndex.collectAsState()
     val sampleCount by viewModel.sampleCount.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
+    val sensorStatus by viewModel.sensorCollector.sensorStatus.collectAsState()
+    val lastQrEvent by viewModel.lastQrEvent.collectAsState()
 
     var showRecordings by remember { mutableStateOf(false) }
 
@@ -80,17 +81,20 @@ fun CameraScreen(viewModel: RecordingViewModel) {
         permissionsState.launchMultiplePermissionRequest()
     }
 
-    val allGranted = permissionsState.permissions.all { it.status.isGranted }
+    // Camera is required; audio is nice-to-have (recording works without it)
+    val cameraGranted = permissionsState.permissions
+        .firstOrNull { it.permission == Manifest.permission.CAMERA }
+        ?.status?.isGranted == true
 
-    LaunchedEffect(allGranted) {
-        if (allGranted) {
+    LaunchedEffect(cameraGranted) {
+        if (cameraGranted) {
             viewModel.initialize(lifecycleOwner)
         }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         // Camera preview
-        if (allGranted) {
+        if (cameraGranted) {
             AndroidView(
                 factory = { ctx ->
                     PreviewView(ctx).apply {
@@ -152,39 +156,78 @@ fun CameraScreen(viewModel: RecordingViewModel) {
             ) {
                 RecordingInfoPanel(
                     sampleCount = sampleCount,
-                    lensLabel = if (lenses.isNotEmpty()) lenses[currentLensIndex].label else "--"
+                    lensLabel = lenses.getOrNull(currentLensIndex)?.label ?: "--"
                 )
             }
 
             if (isRecording) Spacer(modifier = Modifier.height(20.dp))
 
-            // Lens picker
-            if (lenses.size > 1) {
+            // Sensor status warning
+            if (sensorStatus.startsWith("Missing")) {
+                Text(
+                    text = sensorStatus,
+                    color = Color.Yellow.copy(alpha = 0.8f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.4f))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            // Lens picker — show even with 1 camera so user sees which lens is active
+            if (lenses.isNotEmpty()) {
                 LensPicker(
                     lenses = lenses.map { it.label },
                     selectedIndex = currentLensIndex,
-                    enabled = !isRecording,
+                    enabled = !isRecording && lenses.size > 1,
                     onSelect = { viewModel.switchCamera(it) }
                 )
                 Spacer(modifier = Modifier.height(24.dp))
             }
 
-            // Record button
-            RecordButton(
+            // QR scan status indicator
+            QrStatusIndicator(
                 isRecording = isRecording,
-                onClick = { viewModel.toggleRecording() }
-            )
-
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Text(
-                text = if (isRecording) "Recording" else "Ready",
-                color = Color.White.copy(alpha = 0.7f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
+                lastQrEvent = lastQrEvent
             )
 
             Spacer(modifier = Modifier.height(32.dp))
+        }
+    }
+
+    // Error snackbar
+    errorMessage?.let { msg ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFFB00020))
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .clickable { viewModel.clearError() },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = msg,
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "OK",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 
@@ -331,67 +374,66 @@ private fun LensPicker(
 }
 
 @Composable
-private fun RecordButton(isRecording: Boolean, onClick: () -> Unit) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale = if (isPressed) 0.9f else 1.0f
-
-    Box(
-        modifier = Modifier
-            .scale(scale)
-            .size(76.dp)
-            .clip(CircleShape)
-            .clickable(interactionSource = interactionSource, indication = null) { onClick() },
-        contentAlignment = Alignment.Center
+private fun QrStatusIndicator(isRecording: Boolean, lastQrEvent: String?) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Outer ring
-        Box(
-            modifier = Modifier
-                .size(76.dp)
-                .clip(CircleShape)
-                .background(Color.Transparent)
-                .then(
-                    Modifier.background(
-                        color = Color.Transparent,
-                        shape = CircleShape
-                    )
-                )
-        ) {
-            // White ring border
-            Box(
+        if (isRecording) {
+            // Recording indicator — red pulsing dot + text
+            Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(2.dp)
-                    .clip(CircleShape)
-                    .background(Color.White),
-                contentAlignment = Alignment.Center
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Red.copy(alpha = 0.8f))
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(4.dp)
+                        .size(12.dp)
                         .clip(CircleShape)
-                        .background(Color.Transparent)
-                ) {
-                    // Inner shape
-                    if (isRecording) {
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .align(Alignment.Center)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color.Red)
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(CircleShape)
-                                .background(Color.Red)
-                        )
-                    }
-                }
+                        .background(Color.White)
+                )
+                Text(
+                    text = "REC",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Show STOP QR to end",
+                color = Color.White.copy(alpha = 0.6f),
+                fontSize = 12.sp
+            )
+        } else {
+            // Waiting for QR — scanning animation
+            Icon(
+                Icons.Default.QrCodeScanner,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.7f),
+                modifier = Modifier.size(48.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Show START QR to begin",
+                color = Color.White.copy(alpha = 0.7f),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
+        // Last QR event feedback
+        lastQrEvent?.let { event ->
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = event,
+                color = Color.Green.copy(alpha = 0.8f),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
         }
     }
 }
